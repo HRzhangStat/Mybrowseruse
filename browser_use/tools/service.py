@@ -38,10 +38,12 @@ from browser_use.tools.views import (
 	CloseTabAction,
 	DoneAction,
 	GetDropdownOptionsAction,
+    PythonCodeAction,
 	InputTextAction,
 	NavigateAction,
 	NoParamsAction,
 	ScrollAction,
+    ShellCommandAction,
 	SearchAction,
 	SelectDropdownOptionAction,
 	SendKeysAction,
@@ -52,6 +54,14 @@ from browser_use.tools.views import (
 from browser_use.utils import time_execution_sync
 
 logger = logging.getLogger(__name__)
+
+
+def _is_dev_logging_enabled() -> bool:
+	try:
+		from browser_use.config import CONFIG
+		return (getattr(CONFIG, 'BROWSER_USE_LOGGING_LEVEL', 'info') or 'info').lower() == 'dev'
+	except Exception:
+		return False
 
 # Import EnhancedDOMTreeNode and rebuild event models that have forward references to it
 # This must be done after all imports are complete
@@ -653,10 +663,22 @@ You will be given a query and the markdown of a webpage that has been filtered t
 			prompt = f'<query>\n{query}\n</query>\n\n<content_stats>\n{stats_summary}\n</content_stats>\n\n<webpage_content>\n{content}\n</webpage_content>'
 
 			try:
+				from browser_use.llm.prompt_logger import log_llm_request, log_llm_response_text
+				messages_for_log = [SystemMessage(content=system_prompt), UserMessage(content=prompt)]
+				try:
+					log_llm_request(messages_for_log, provider=page_extraction_llm.provider, model=str(getattr(page_extraction_llm, 'model', '')))
+				except Exception:
+					pass
+
 				response = await asyncio.wait_for(
-					page_extraction_llm.ainvoke([SystemMessage(content=system_prompt), UserMessage(content=prompt)]),
+					page_extraction_llm.ainvoke(messages_for_log),
 					timeout=120.0,
 				)
+
+				try:
+					log_llm_response_text(response.completion if hasattr(response, 'completion') else str(response), provider=page_extraction_llm.provider, model=str(getattr(page_extraction_llm, 'model', '')))
+				except Exception:
+					pass
 
 				current_url = await browser_session.get_current_page_url()
 				extracted_content = (
@@ -1046,6 +1068,110 @@ Validated Code (after quote fixing):
 				logger.info(error_msg)
 				return ActionResult(error=error_msg)
 
+		# System-level tools (non-browser): shell command and python code execution
+		@self.registry.action('')
+		async def run_shell(tool_name: str, command: str, working_dir: str | None, timeout_seconds: int):
+			import subprocess
+			import shlex
+			from pathlib import Path
+
+			# Bound timeout
+			timeout = max(1, min(300, timeout_seconds))
+			cwd = None
+			if working_dir:
+				try:
+					cwd = str(Path(working_dir).resolve())
+				except Exception:
+					cwd = working_dir
+
+			# Use shlex.split for safety; if complex, fallback to shell=True
+			try:
+				args = shlex.split(command)
+				completed = await asyncio.to_thread(
+					subprocess.run,
+					args,
+					cwd=cwd,
+					capture_output=True,
+					text=True,
+					timeout=timeout,
+				)
+			except ValueError:
+				# Fallback: let shell parse
+				completed = await asyncio.to_thread(
+					subprocess.run,
+					command,
+					cwd=cwd,
+					shell=True,
+					capture_output=True,
+					text=True,
+					timeout=timeout,
+				)
+			except subprocess.TimeoutExpired:
+				msg = f"[{tool_name}] Command timed out after {timeout}s"
+				logger.info(msg)
+				return ActionResult(error=msg)
+			except Exception as e:
+				msg = f"[{tool_name}] Failed to run command: {type(e).__name__}: {e}"
+				logger.info(msg)
+				return ActionResult(error=msg)
+
+			stdout = completed.stdout or ''
+			stderr = completed.stderr or ''
+			code = completed.returncode
+			MAX = 20000
+			def trim(text: str) -> str:
+				return text if len(text) <= MAX else text[:MAX-50] + '\n... [Truncated]'
+			combined = f"[{tool_name}] exit={code}\nSTDOUT:\n{trim(stdout)}\nSTDERR:\n{trim(stderr)}"
+			logger.info(combined)
+			if code == 0:
+				return ActionResult(extracted_content=combined, long_term_memory=combined)
+			return ActionResult(error=combined)
+
+		@self.registry.action('')
+		async def run_python(tool_name: str, code: str, working_dir: str | None, timeout_seconds: int):
+			import subprocess
+			import sys
+			from pathlib import Path
+
+			timeout = max(1, min(300, timeout_seconds))
+			cwd = None
+			if working_dir:
+				try:
+					cwd = str(Path(working_dir).resolve())
+				except Exception:
+					cwd = working_dir
+
+			# Run Python in a subprocess for isolation and timeouts
+			try:
+				completed = await asyncio.to_thread(
+					subprocess.run,
+					[sys.executable, '-c', code],
+					cwd=cwd,
+					capture_output=True,
+					text=True,
+					timeout=timeout,
+				)
+			except subprocess.TimeoutExpired:
+				msg = f"[{tool_name}] Python code timed out after {timeout}s"
+				logger.info(msg)
+				return ActionResult(error=msg)
+			except Exception as e:
+				msg = f"[{tool_name}] Failed to execute Python code: {type(e).__name__}: {e}"
+				logger.info(msg)
+				return ActionResult(error=msg)
+
+			stdout = completed.stdout or ''
+			stderr = completed.stderr or ''
+			ret = completed.returncode
+			MAX = 20000
+			def trim(text: str) -> str:
+				return text if len(text) <= MAX else text[:MAX-50] + '\n... [Truncated]'
+			combined = f"[{tool_name}] exit={ret}\nSTDOUT:\n{trim(stdout)}\nSTDERR:\n{trim(stderr)}"
+			logger.info(combined)
+			if ret == 0:
+				return ActionResult(extracted_content=combined, long_term_memory=combined)
+			return ActionResult(error=combined)
+
 	def _validate_and_fix_javascript(self, code: str) -> str:
 		"""Validate and fix common JavaScript issues before execution"""
 
@@ -1236,6 +1362,38 @@ Validated Code (after quote fixing):
 							sensitive_data=sensitive_data,
 							available_file_paths=available_file_paths,
 						)
+						# DEV 模式：记录工具调用输入输出摘要
+						if _is_dev_logging_enabled():
+							try:
+								# 输入摘要
+								def _short(v):
+									vs = str(v)
+									return vs if len(vs) <= 120 else vs[:120] + '...'
+								inp_parts = []
+								if isinstance(params, dict):
+									for k, v in params.items():
+										if k in ('index','url','text','success','pages','down','new_tab') or isinstance(v, (str,int,bool)):
+											inp_parts.append(f'{k}={_short(v)})'.rstrip(')'))
+								inp_str = ', '.join(inp_parts)
+								logger.info(f'[DEV] tool.in  {action_name}({inp_str})')
+								# 输出摘要
+								out_summary = None
+								try:
+									from browser_use.agent.views import ActionResult as AgentActionResult
+									if isinstance(result, AgentActionResult):
+										if result.error:
+											out_summary = f'error={_short(result.error)}'
+										elif result.extracted_content:
+											out_summary = f'extracted={_short(result.extracted_content)}'
+										elif result.long_term_memory:
+											out_summary = f'memory={_short(result.long_term_memory)}'
+										else:
+											out_summary = 'ok'
+								except Exception:
+									out_summary = 'ok'
+								logger.info(f'[DEV] tool.out {action_name}: {out_summary}')
+							except Exception:
+								pass
 					except BrowserError as e:
 						logger.error(f'❌ Action {action_name} failed with BrowserError: {str(e)}')
 						result = handle_browser_error(e)

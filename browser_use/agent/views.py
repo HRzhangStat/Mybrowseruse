@@ -53,6 +53,9 @@ class AgentSettings(BaseModel):
 	llm_timeout: int = 60  # Timeout in seconds for LLM calls (auto-detected: 30s for gemini, 90s for o3, 60s default)
 	step_timeout: int = 180  # Timeout in seconds for each step
 	final_response_after_failure: bool = True  # If True, attempt one final recovery call after max_failures
+	# Trajectory collection
+	collect_trajectory: bool = False
+	trajectory_dir: str | Path | None = None
 
 
 class AgentState(BaseModel):
@@ -152,6 +155,10 @@ class AgentOutput(BaseModel):
 	thinking: str | None = None
 	evaluation_previous_goal: str | None = None
 	memory: str | None = None
+	# Optional top-level experience memory field for schemas that separate it from memory
+	experience_memory: str | None = None
+	# Optional top-level knowledge field to capture new domain knowledge to persist
+	knowledge: str | None = None
 	next_goal: str | None = None
 	action: list[ActionModel] = Field(
 		...,
@@ -338,6 +345,7 @@ class AgentHistory(BaseModel):
 			model_output_dump = {
 				'evaluation_previous_goal': self.model_output.evaluation_previous_goal,
 				'memory': self.model_output.memory,
+				'experience_memory': getattr(self.model_output, 'experience_memory', None),
 				'next_goal': self.model_output.next_goal,
 				'action': action_dump,  # This preserves the actual action data
 			}

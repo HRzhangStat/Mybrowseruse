@@ -84,6 +84,8 @@ class AgentMessagePrompt:
 		vision_detail_level: Literal['auto', 'low', 'high'] = 'auto',
 		include_recent_events: bool = False,
 		sample_images: list[ContentPartTextParam | ContentPartImageParam] | None = None,
+		experience_memory_text: str | None = None,
+		knowledge_text: str | None = None,
 	):
 		self.browser_state: 'BrowserStateSummary' = browser_state_summary
 		self.file_system: 'FileSystem | None' = file_system
@@ -100,6 +102,8 @@ class AgentMessagePrompt:
 		self.vision_detail_level = vision_detail_level
 		self.include_recent_events = include_recent_events
 		self.sample_images = sample_images or []
+		self.experience_memory_text = experience_memory_text
+		self.knowledge_text = knowledge_text
 		assert self.browser_state
 
 	def _extract_page_statistics(self) -> dict[str, int]:
@@ -324,6 +328,16 @@ Available tabs:
 			+ (self.agent_history_description.strip('\n') if self.agent_history_description else '')
 			+ '\n</agent_history>\n\n'
 		)
+		if self.experience_memory_text:
+			state_description += '<experience_memory>\n' + self.experience_memory_text.strip('\n') + '\n</experience_memory>\n\n'
+		else:
+			state_description += '<experience_memory>\n[none]\n</experience_memory>\n\n'
+
+		# Inject knowledge block
+		if self.knowledge_text:
+			state_description += '<knowledge>\n' + self.knowledge_text.strip('\n') + '\n</knowledge>\n\n'
+		else:
+			state_description += '<knowledge>\n[none]\n</knowledge>\n\n'
 		state_description += '<agent_state>\n' + self._get_agent_state_description().strip('\n') + '\n</agent_state>\n'
 		state_description += '<browser_state>\n' + self._get_browser_state_description().strip('\n') + '\n</browser_state>\n'
 		# Only add read_state if it has content

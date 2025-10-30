@@ -290,6 +290,8 @@ class MessageManager:
 		page_filtered_actions: str | None = None,
 		sensitive_data=None,
 		available_file_paths: list[str] | None = None,  # Always pass current available_file_paths
+		experience_memory_text: str | None = None,
+		knowledge_text: str | None = None,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -354,6 +356,8 @@ class MessageManager:
 			vision_detail_level=self.vision_detail_level,
 			include_recent_events=self.include_recent_events,
 			sample_images=self.sample_images,
+			experience_memory_text=experience_memory_text,
+			knowledge_text=knowledge_text,
 		).get_user_message(effective_use_vision)
 
 		# Store state message text for history
@@ -422,6 +426,50 @@ class MessageManager:
 		"""Add a contextual message specific to this step (e.g., validation errors, retry instructions, timeout warnings)"""
 		# Don't filter context messages - they should contain normal conversation or error messages
 		self.state.history.context_messages.append(message)
+
+	def inject_human_instruction(self, instruction: str) -> None:
+		"""Inject a <human_instruction> block directly into the current state user message.
+
+		If the state message content is a string, append the instruction block at the end.
+		If the state message content is a list of parts, insert a text part right after the first text part
+		to keep it close to the main textual description and before images.
+		"""
+
+		if not instruction or not instruction.strip():
+			return
+
+		msg = f"<human_instruction>\n{instruction.strip()}\n</human_instruction>"
+
+		state_message = self.state.history.state_message
+		from browser_use.llm.messages import UserMessage, ContentPartTextParam
+
+		if isinstance(state_message, UserMessage):
+			# String content: append at the end
+			if isinstance(state_message.content, str):
+				separator = "\n\n" if len(state_message.content.strip()) else ""
+				state_message.content = state_message.content + separator + msg
+				return
+
+			# List content: insert a text part after the first text part
+			if isinstance(state_message.content, list):
+				insert_index = None
+				for idx, part in enumerate(state_message.content):
+					try:
+						if isinstance(part, ContentPartTextParam):
+							insert_index = idx + 1
+							break
+					except Exception:
+						pass
+
+				new_part = ContentPartTextParam(text=msg)
+				if insert_index is None:
+					state_message.content.insert(0, new_part)
+				else:
+					state_message.content.insert(insert_index, new_part)
+				return
+
+		# Fallback: if for some reason state message isn't a UserMessage, add as a context message
+		self._add_context_message(UserMessage(content=msg))
 
 	@time_execution_sync('--filter_sensitive_data')
 	def _filter_sensitive_data(self, message: BaseMessage) -> BaseMessage:

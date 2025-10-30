@@ -119,6 +119,9 @@ def setup_logging(stream=None, log_level=None, force_setup=False, debug_log_file
 		log_level = 35  # RESULT level value
 	elif log_type == 'debug':
 		log_level = logging.DEBUG
+	elif log_type == 'dev':
+		# DEV 模式：以 INFO 为主，输出我们手工添加的摘要日志
+		log_level = logging.INFO
 	else:
 		log_level = logging.INFO
 

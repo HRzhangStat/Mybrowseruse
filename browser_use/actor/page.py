@@ -455,6 +455,17 @@ Before you return the element index, reason about the state and elements for a s
 			# thinking: str
 			element_highlight_index: int | None
 
+		# Log LLM request/response
+		try:
+			from browser_use.llm.prompt_logger import log_llm_request, log_llm_response_parsed
+			messages_for_log = [system_message, state_message]
+			try:
+				log_llm_request(messages_for_log, provider=llm.provider, model=str(getattr(llm, 'model', '')))
+			except Exception:
+				pass
+		except Exception:
+			pass
+
 		llm_response = await llm.ainvoke(
 			[
 				system_message,
@@ -462,6 +473,12 @@ Before you return the element index, reason about the state and elements for a s
 			],
 			output_format=ElementResponse,
 		)
+
+		try:
+			from browser_use.llm.prompt_logger import log_llm_response_parsed
+			log_llm_response_parsed(llm_response.completion, provider=llm.provider, model=str(getattr(llm, 'model', '')))
+		except Exception:
+			pass
 
 		element_highlight_index = llm_response.completion.element_highlight_index
 
@@ -538,12 +555,24 @@ You will be given a query and the markdown of a webpage that has been filtered t
 		import asyncio
 
 		try:
+			from browser_use.llm.prompt_logger import log_llm_request, log_llm_response_parsed
+			messages_for_log = [SystemMessage(content=system_prompt), UserMessage(content=prompt_content)]
+			try:
+				log_llm_request(messages_for_log, provider=llm.provider, model=str(getattr(llm, 'model', '')))
+			except Exception:
+				pass
+
 			response = await asyncio.wait_for(
 				llm.ainvoke(
-					[SystemMessage(content=system_prompt), UserMessage(content=prompt_content)], output_format=structured_output
+					messages_for_log, output_format=structured_output
 				),
 				timeout=120.0,
 			)
+
+			try:
+				log_llm_response_parsed(response.completion, provider=llm.provider, model=str(getattr(llm, 'model', '')))
+			except Exception:
+				pass
 
 			# Return the structured output BaseModel instance
 			return response.completion

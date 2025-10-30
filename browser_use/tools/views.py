@@ -88,3 +88,18 @@ class GetDropdownOptionsAction(BaseModel):
 class SelectDropdownOptionAction(BaseModel):
 	index: int
 	text: str = Field(description='exact text/value')
+
+
+# New Tools: Shell command and Python code execution
+class ShellCommandAction(BaseModel):
+    tool_name: str = Field(description='an arbitrary name for this invocation')
+    command: str = Field(description='the shell command to execute')
+    working_dir: str | None = Field(default=None, description='optional working directory')
+    timeout_seconds: int = Field(default=60, description='timeout in seconds (1-300)')
+
+
+class PythonCodeAction(BaseModel):
+    tool_name: str = Field(description='an arbitrary name for this invocation')
+    code: str = Field(description='python code to execute with current interpreter')
+    working_dir: str | None = Field(default=None, description='optional working directory')
+    timeout_seconds: int = Field(default=60, description='timeout in seconds (1-300)')

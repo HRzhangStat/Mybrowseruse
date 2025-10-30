@@ -33,6 +33,7 @@ from pydantic import BaseModel, ValidationError
 from uuid_extensions import uuid7str
 
 from browser_use import Browser, BrowserProfile, BrowserSession
+from browser_use.trajectory.service import TrajectoryService
 
 # Lazy import for gif to avoid heavy agent.views import at startup
 # from browser_use.agent.gif import create_history_gif
@@ -74,6 +75,13 @@ from browser_use.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_dev_logging_enabled() -> bool:
+	try:
+		return (getattr(CONFIG, 'BROWSER_USE_LOGGING_LEVEL', 'info') or 'info').lower() == 'dev'
+	except Exception:
+		return False
 
 
 def log_response(response: AgentOutput, registry=None, logger=None) -> None:
@@ -135,6 +143,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Initial agent run parameters
 		sensitive_data: dict[str, str | dict[str, str]] | None = None,
 		initial_actions: list[dict[str, dict[str, Any]]] | None = None,
+		# Human gate callback (approve/deny an action before execution)
+		register_action_approval_callback: (
+			Callable[[dict[str, Any], int, int], Awaitable[bool]]  # Async: (action_json, action_index, total_actions)
+			| Callable[[dict[str, Any], int, int], bool]  # Sync variant
+			| None
+		) = None,
 		# Cloud Callbacks
 		register_new_step_callback: (
 			Callable[['BrowserStateSummary', 'AgentOutput', int], None]  # Sync callback
@@ -304,6 +318,25 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Initialize file system and screenshot service
 		self._set_file_system(file_system_path)
+
+		# Trajectory setup (video/assets/action index)
+		self.trajectory_service: TrajectoryService | None = None
+		if self.settings.collect_trajectory:
+			try:
+				trajectory_root = Path(self.settings.trajectory_dir).expanduser().resolve() if self.settings.trajectory_dir else self.agent_directory
+				self.trajectory_service = TrajectoryService(
+					base_dir=trajectory_root,
+					session_id=self.session_id,
+					agent_id=self.task_id,
+					task=self.task,
+				)
+				# Point video recorder to our trajectory video dir
+				try:
+					self.browser_session.browser_profile.record_video_dir = self.trajectory_service.get_video_dir()
+				except Exception:
+					pass
+			except Exception as e:
+				self.logger.error(f'Failed to initialize TrajectoryService: {e}')
 		self._set_screenshot_service()
 
 		# Action setup
@@ -417,6 +450,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Callbacks
 		self.register_new_step_callback = register_new_step_callback
+		self.register_action_approval_callback = register_action_approval_callback
 		self.register_done_callback = register_done_callback
 		self.register_should_stop_callback = register_should_stop_callback
 		self.register_external_agent_status_raise_error_callback = register_external_agent_status_raise_error_callback
@@ -443,6 +477,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Event-based pause control (kept out of AgentState for serialization)
 		self._external_pause_event = asyncio.Event()
 		self._external_pause_event.set()
+
+		# Human approval state (used to skip duplicate gates inside multi_act when already approved)
+		self._approval_checked: bool = False
 
 	def _enhance_task_with_schema(self, task: str, output_model_schema: type[AgentStructuredOutput] | None) -> str:
 		"""Enhance task description with output schema information if provided."""
@@ -658,6 +695,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Initialize timing first, before any exceptions can occur
 
 		self.step_start_time = time.time()
+		# Reset approval flag for this step
+		self._approval_checked = False
 
 		browser_state_summary = None
 
@@ -665,8 +704,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			# Phase 1: Prepare context and timing
 			browser_state_summary = await self._prepare_context(step_info)
 
-			# Phase 2: Get model output and execute actions
+			# Phase 2: Get model output and execute actions (with human-in-the-loop gate)
 			await self._get_next_action(browser_state_summary)
+			await self._human_review_and_rethink(browser_state_summary)
 			await self._execute_actions()
 
 			# Phase 3: Post-processing
@@ -678,6 +718,92 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		finally:
 			await self._finalize(browser_state_summary)
+
+	async def _human_review_and_rethink(self, browser_state_summary: BrowserStateSummary) -> None:
+		"""Human-in-the-loop: ask for approval; if rejected with guidance, add guidance and rethink.
+
+		Loop until human approves or no guidance is provided.
+		"""
+		# If no callback configured or no model output yet, nothing to do
+		if self.register_action_approval_callback is None or self.state.last_model_output is None:
+			return
+
+		# Only check the first proposed action for approval to gate the whole batch
+		proposed_actions = self.state.last_model_output.action or []
+		if len(proposed_actions) == 0:
+			return
+
+		# Guard to avoid infinite loops
+		max_rethink_rounds = 5
+		rethink_round = 0
+
+		while rethink_round <= max_rethink_rounds:
+			await self._check_stop_or_pause()
+
+			# Build approval input based on first action (gate entire step by representative first action)
+			first_action = proposed_actions[0]
+			approval_input = first_action.model_dump(exclude_none=True)
+
+			approved, human_instruction = await self._call_action_approval_with_instruction(approval_input, 0, len(proposed_actions))
+
+			if approved:
+				# Mark as checked so multi_act skips duplicate gate within this step
+				self._approval_checked = True
+				return
+
+			# Not approved: if guidance provided, inject it and rethink; otherwise stop here
+			if human_instruction and human_instruction.strip():
+				self._message_manager.inject_human_instruction(human_instruction)
+				# Re-think with added guidance
+				await self._get_next_action(browser_state_summary)
+				proposed_actions = self.state.last_model_output.action or []
+				rethink_round += 1
+				continue
+			else:
+				# No guidance -> do not proceed; leave as-is (execution will likely no-op if actions empty)
+				return
+
+	async def _call_action_approval_with_instruction(
+		self,
+		approval_input: dict[str, Any],
+		action_index: int,
+		total_actions: int,
+	) -> tuple[bool, str | None]:
+		"""Call approval callback; support flexible return formats:
+		- bool -> (approved, None)
+		- tuple(bool, str) -> (approved, instruction)
+		- dict with keys {approved: bool, human_instruction: str}
+		- str -> treated as guidance with approved=False
+		On error, defaults to (False, None).
+		"""
+		try:
+			cb = self.register_action_approval_callback
+			if inspect.iscoroutinefunction(cb):
+				resp = await cb(approval_input, action_index, total_actions)  # type: ignore[misc]
+			else:
+				resp = cb(approval_input, action_index, total_actions)  # type: ignore[misc]
+		except Exception as e:
+			self.logger.error(f'Approval callback raised error: {type(e).__name__}: {e}')
+			return False, None
+
+		# Normalize response
+		if isinstance(resp, bool):
+			return resp, None
+		if isinstance(resp, str):
+			return False, resp
+		if isinstance(resp, tuple) and len(resp) >= 1:
+			approved = bool(resp[0])
+			instruction = str(resp[1]) if len(resp) > 1 and resp[1] is not None else None
+			return approved, instruction
+		if isinstance(resp, dict):
+			approved = bool(resp.get('approved', False))
+			instruction = resp.get('human_instruction')
+			if instruction is not None:
+				instruction = str(instruction)
+			return approved, instruction
+
+		# Fallback: treat unknown types as not approved
+		return False, None
 
 	async def _prepare_context(self, step_info: AgentStepInfo | None = None) -> BrowserStateSummary:
 		"""Prepare the context for the step: browser state, action models, page actions"""
@@ -705,6 +831,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Update action models with page-specific actions
 		self.logger.debug(f'📝 Step {self.state.n_steps}: Updating action models...')
+
 		await self._update_action_models_for_page(browser_state_summary.url)
 
 		# Get page-specific filtered actions
@@ -722,11 +849,197 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			page_filtered_actions=page_filtered_actions if page_filtered_actions else None,
 			sensitive_data=self.sensitive_data,
 			available_file_paths=self.available_file_paths,  # Always pass current available_file_paths
+			experience_memory_text=self._retrieve_experience_memory_text(browser_state_summary),
+			knowledge_text=self._retrieve_knowledge_text(browser_state_summary),
 		)
 
 		await self._force_done_after_last_step(step_info)
 		await self._force_done_after_failure()
 		return browser_state_summary
+
+	def _retrieve_experience_memory_text(self, browser_state_summary: BrowserStateSummary | None) -> str | None:
+		"""Retrieve relevant experience memory for current context using MemoryAgent.
+
+		Returns formatted text to inject into user message <experience_memory>.
+		"""
+		try:
+			from browser_use.experience_memory import MemoryAgent
+			from browser_use.experience_memory.service import RetrievalQuery
+
+			history_text = None
+			if self.history and self.history.history:
+				recent = self.history.history[-1]
+				if recent.model_output:
+					parts = []
+					if recent.model_output.evaluation_previous_goal:
+						parts.append(str(recent.model_output.evaluation_previous_goal))
+					if recent.model_output.memory:
+						parts.append(str(recent.model_output.memory))
+					if recent.model_output.next_goal:
+						parts.append(str(recent.model_output.next_goal))
+					history_text = '\n'.join(parts) if parts else None
+
+			query = RetrievalQuery(
+				task=self.task,
+				todo=self.file_system.get_todo_contents() if self.file_system else None,
+				history_recent=history_text,
+				url=browser_state_summary.url if browser_state_summary else None,
+				tags=None,
+			)
+			agent = MemoryAgent()
+			items = agent.retrieve(query, top_k=5)
+			if not items:
+				return None
+			return agent.format_for_prompt(items)
+		except Exception as e:
+			self.logger.debug(f'Experience memory retrieval failed: {e}')
+			return None
+
+	def _persist_experience_memory_from_output(self, memory_field: str, browser_state_summary: BrowserStateSummary | None) -> None:
+		"""Parse assistant memory field, extract <experience_memory>...</experience_memory>, and append to store."""
+		import re
+		from uuid_extensions import uuid7str
+		from browser_use.experience_memory import ExperienceMemoryStore, ExperienceMemoryItem
+
+		pattern = re.compile(r'<experience_memory>([\s\S]*?)</experience_memory>', re.IGNORECASE)
+		match = pattern.search(memory_field or '')
+		if not match:
+			return
+		content = match.group(1).strip()
+		if not content or content.lower() == '[none]':
+			return
+
+		urls = [browser_state_summary.url] if browser_state_summary and browser_state_summary.url else []
+		item = ExperienceMemoryItem(
+			id=uuid7str(),
+			source='browser_use_agent',
+			summary=content[:4000],
+			tags=[],
+			data={
+				'task': self.task,
+				'urls': urls,
+				'agent_id': self.task_id,
+			},
+		)
+		ExperienceMemoryStore().append(item)
+
+	def _retrieve_knowledge_text(self, browser_state_summary: BrowserStateSummary | None) -> str | None:
+		"""Retrieve relevant knowledge for current context using KnowledgeAgent.
+
+		Returns formatted text to inject into user message <knowledge>.
+		"""
+		try:
+			from browser_use.experience_memory.knowledge_service import KnowledgeAgent
+			from browser_use.experience_memory.service import RetrievalQuery
+
+			history_text = None
+			if self.history and self.history.history:
+				recent = self.history.history[-1]
+				if recent.model_output:
+					parts = []
+					if recent.model_output.evaluation_previous_goal:
+						parts.append(str(recent.model_output.evaluation_previous_goal))
+					if recent.model_output.memory:
+						parts.append(str(recent.model_output.memory))
+					if getattr(recent.model_output, 'knowledge', None):
+						parts.append(str(getattr(recent.model_output, 'knowledge')))
+					history_text = '\n'.join(parts) if parts else None
+
+			query = RetrievalQuery(
+				task=self.task,
+				todo=self.file_system.get_todo_contents() if self.file_system else None,
+				history_recent=history_text,
+				url=browser_state_summary.url if browser_state_summary else None,
+				tags=None,
+			)
+			agent = KnowledgeAgent()
+			items = agent.retrieve(query, top_k=5)
+			if not items:
+				return None
+			return agent.format_for_prompt(items)
+		except Exception as e:
+			self.logger.debug(f'Knowledge retrieval failed: {e}')
+			return None
+
+	def _persist_knowledge_from_output(self, memory_field: str, browser_state_summary: BrowserStateSummary | None) -> None:
+		"""Parse assistant memory field, extract <knowledge>...</knowledge>, and append to knowledge store."""
+		import re
+		from uuid_extensions import uuid7str
+		from browser_use.experience_memory.knowledge_models import KnowledgeItem
+		from browser_use.experience_memory.knowledge_service import KnowledgeStore
+
+		pattern = re.compile(r'<knowledge>([\s\S]*?)</knowledge>', re.IGNORECASE)
+		match = pattern.search(memory_field or '')
+		if not match:
+			return
+		content = match.group(1).strip()
+		if not content or content.lower() == '[none]':
+			return
+
+		urls = [browser_state_summary.url] if browser_state_summary and browser_state_summary.url else []
+		item = KnowledgeItem(
+			id=uuid7str(),
+			source='browser_use_agent',
+			summary=content[:4000],
+			tags=[],
+			data={
+				'task': self.task,
+				'urls': urls,
+				'agent_id': self.task_id,
+			},
+		)
+		KnowledgeStore().append(item)
+
+	def _persist_knowledge_content(self, content: str | None, browser_state_summary: BrowserStateSummary | None) -> None:
+		"""Persist provided knowledge content directly if valid."""
+		from uuid_extensions import uuid7str
+		from browser_use.experience_memory.knowledge_models import KnowledgeItem
+		from browser_use.experience_memory.knowledge_service import KnowledgeStore
+
+		if not content:
+			return
+		text = content.strip()
+		if not text or text.lower() == '[none]':
+			return
+
+		urls = [browser_state_summary.url] if browser_state_summary and browser_state_summary.url else []
+		item = KnowledgeItem(
+			id=uuid7str(),
+			source='browser_use_agent',
+			summary=text[:4000],
+			tags=[],
+			data={
+				'task': self.task,
+				'urls': urls,
+				'agent_id': self.task_id,
+			},
+		)
+		KnowledgeStore().append(item)
+
+	def _persist_experience_memory_content(self, content: str | None, browser_state_summary: BrowserStateSummary | None) -> None:
+		"""Persist provided experience memory content directly if valid."""
+		from uuid_extensions import uuid7str
+		from browser_use.experience_memory import ExperienceMemoryStore, ExperienceMemoryItem
+
+		if not content:
+			return
+		text = content.strip()
+		if not text or text.lower() == '[none]':
+			return
+
+		urls = [browser_state_summary.url] if browser_state_summary and browser_state_summary.url else []
+		item = ExperienceMemoryItem(
+			id=uuid7str(),
+			source='browser_use_agent',
+			summary=text[:4000],
+			tags=[],
+			data={
+				'task': self.task,
+				'urls': urls,
+				'agent_id': self.task_id,
+			},
+		)
+		ExperienceMemoryStore().append(item)
 
 	@observe_debug(ignore_input=True, name='get_next_action')
 	async def _get_next_action(self, browser_state_summary: BrowserStateSummary) -> None:
@@ -850,6 +1163,26 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				state_message=self._message_manager.last_state_message_text,
 			)
 
+			# Record trajectory step (best-effort)
+			if self.settings.collect_trajectory and self.trajectory_service is not None:
+				try:
+					selector_map = (
+						browser_state_summary.dom_state.selector_map if browser_state_summary.dom_state and browser_state_summary.dom_state.selector_map else None
+					)
+					await self.trajectory_service.record_step(
+						step_number=self.state.n_steps,
+						page_url=browser_state_summary.url,
+						page_title=browser_state_summary.title,
+						screenshot_path=self.history.history[-1].state.screenshot_path if self.history.history else None,
+						model_output=self.state.last_model_output,
+						results=self.state.last_result or [],
+						step_started_at=self.step_start_time,
+						step_ended_at=step_end_time,
+						selector_map=selector_map,
+					)
+				except Exception as e:
+					self.logger.debug(f'Trajectory step recording failed: {e}')
+
 		# Log step completion summary
 		self._log_step_completion_summary(self.step_start_time, self.state.last_result)
 
@@ -957,6 +1290,73 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					self.state.last_model_output,
 					self.state.n_steps,
 				)
+
+		# Persist assistant-provided experience memory and knowledge if present
+		try:
+			if self.state.last_model_output:
+				# Prefer top-level experience_memory when provided
+				top_level_em = getattr(self.state.last_model_output, 'experience_memory', None)
+				if top_level_em:
+					self._persist_experience_memory_content(top_level_em, browser_state_summary)
+				elif self.state.last_model_output.memory:
+					self._persist_experience_memory_from_output(self.state.last_model_output.memory, browser_state_summary)
+
+				# Handle knowledge persistence
+				top_level_kn = getattr(self.state.last_model_output, 'knowledge', None)
+				if top_level_kn:
+					self._persist_knowledge_content(top_level_kn, browser_state_summary)
+				elif self.state.last_model_output.memory:
+					self._persist_knowledge_from_output(self.state.last_model_output.memory, browser_state_summary)
+		except Exception as e:
+			self.logger.debug(f'Experience memory persistence failed: {e}')
+
+		# DEV 模式：输出 user/assistant 摘要
+		if _is_dev_logging_enabled() and self.state.last_model_output:
+			try:
+				from browser_use.llm.messages import UserMessage, AssistantMessage
+				# 记录最后一个 UserMessage 内容（若存在）
+				last_user = None
+				for m in reversed(input_messages):
+					if isinstance(m, UserMessage):
+						last_user = m
+						break
+				if last_user is not None:
+					user_text = getattr(last_user, 'text', None)
+					if not isinstance(user_text, str):
+						user_text = str(getattr(last_user, 'content', ''))
+					self.logger.info(f'[DEV] user: {user_text[:500]}')
+				# 记录 assistant 摘要（只取 current_state 和首个 action 名及关键参数）
+				assistant_state = self.state.last_model_output.current_state
+				state_bits = []
+				if assistant_state.evaluation_previous_goal:
+					state_bits.append(f"eval={assistant_state.evaluation_previous_goal}")
+				if assistant_state.memory:
+					state_bits.append(f"memory={assistant_state.memory[:120]}")
+				if assistant_state.next_goal:
+					state_bits.append(f"next={assistant_state.next_goal}")
+				state_str = ' | '.join(state_bits) if state_bits else ''
+				# 动作摘要
+				actions = self.state.last_model_output.action or []
+				if actions:
+					first = actions[0]
+					ad = first.model_dump(exclude_unset=True) or {}
+					action_name = next(iter(ad.keys())) if ad else 'unknown'
+					params = ad.get(action_name, {}) if ad else {}
+					# 只记录简短参数
+					key_params = []
+					if isinstance(params, dict):
+						for k, v in params.items():
+							if k in ('index','url','text','success') or isinstance(v, (str,int,bool)):
+								vs = str(v)
+								if len(vs) > 80:
+									vs = vs[:80] + '...'
+								key_params.append(f'{k}={vs}')
+					param_str = ', '.join(key_params)
+					self.logger.info(f'[DEV] assistant: {state_str} | action: {action_name}({param_str})')
+				else:
+					self.logger.info(f'[DEV] assistant: {state_str} | action: none')
+			except Exception:
+				pass
 
 		if self.settings.save_conversation_path and self.state.last_model_output:
 			# Treat save_conversation_path as a directory (consistent with other recording paths)
@@ -1187,8 +1587,21 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		kwargs: dict = {'output_format': self.AgentOutput}
 
 		try:
+			# Log request messages
+			from browser_use.llm.prompt_logger import log_llm_request, log_llm_response_parsed
+			try:
+				log_llm_request(input_messages, provider=self.llm.provider, model=str(self.llm.model))
+			except Exception:
+				pass
+
 			response = await self.llm.ainvoke(input_messages, **kwargs)
 			parsed: AgentOutput = response.completion  # type: ignore[assignment]
+
+			# Log parsed response
+			try:
+				log_llm_response_parsed(parsed, provider=self.llm.provider, model=str(self.llm.model))
+			except Exception:
+				pass
 
 			# Replace any shortened URLs in the LLM response back to original URLs
 			if urls_replaced:
@@ -1621,6 +2034,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 			await self.close()
 
+			# Finalize trajectory after browser is closed (video file flushed)
+			if self.settings.collect_trajectory and self.trajectory_service is not None:
+				try:
+					await self.trajectory_service.finalize(
+						history_video_dir=self.trajectory_service.get_video_dir(),
+						started_at=getattr(self, '_session_start_time', None),
+						ended_at=time.time(),
+					)
+				except Exception as e:
+					self.logger.debug(f'Trajectory finalize failed: {e}')
+
 	@observe_debug(ignore_input=True, ignore_output=True)
 	@time_execution_async('--multi_act')
 	async def multi_act(self, actions: list[ActionModel]) -> list[ActionResult]:
@@ -1667,6 +2091,24 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				# Log action before execution
 				self._log_action(action, action_name, i + 1, total_actions)
 
+				# Human approval gate (optional). Skip if already approved at step-level.
+				if self.register_action_approval_callback is not None and not getattr(self, '_approval_checked', False):
+					approval_input = action.model_dump(exclude_none=True)
+					try:
+						if inspect.iscoroutinefunction(self.register_action_approval_callback):
+							approved = await self.register_action_approval_callback(approval_input, i, total_actions)
+						else:
+							approved = self.register_action_approval_callback(approval_input, i, total_actions)
+					except Exception as e:
+						self.logger.error(f'Approval callback raised error: {type(e).__name__}: {e}')
+						approved = False
+
+					if not approved:
+						deny_msg = f'Action {i + 1}/{total_actions} ("{action_name}") denied by human gate.'
+						self.logger.info(f'⛔ {deny_msg}')
+						results.append(ActionResult(error=deny_msg))
+						break
+
 				time_start = time.time()
 
 				result = await self.tools.act(
@@ -1678,6 +2120,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					available_file_paths=self.available_file_paths,
 				)
 
+				# Normalize result type to agent ActionResult to avoid cross-module type mismatches
+				try:
+					from browser_use.agent.views import ActionResult as AgentActionResult
+
+					if not isinstance(result, AgentActionResult):
+						# Convert compatible Pydantic model to local ActionResult
+						result = AgentActionResult.model_validate(result.model_dump(exclude_none=True))  # type: ignore[attr-defined]
+				except Exception:
+					pass
+
 				time_end = time.time()
 				time_elapsed = time_end - time_start
 
@@ -1685,7 +2137,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				if results[-1].is_done or results[-1].error or i == total_actions - 1:
 					break
-
 			except Exception as e:
 				# Handle any exceptions during action execution
 				self.logger.error(f'❌ Executing action {i + 1} failed -> {type(e).__name__}: {e}')
